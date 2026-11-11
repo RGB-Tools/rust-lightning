@@ -2,8 +2,10 @@
 
 // this module uses the online APIs of rgb-lib, which are only available if rgb-lib has been built
 // with support for at least one indexer protocol
-#[cfg(not(any(feature = "electrum", feature = "esplora")))]
-compile_error!("at least one of the `electrum` and `esplora` features needs to be enabled");
+#[cfg(not(any(feature = "bitcoind", feature = "electrum", feature = "esplora")))]
+compile_error!(
+	"at least one of the `bitcoind`, `electrum` and `esplora` features needs to be enabled"
+);
 
 use crate::ln::chan_utils::{
 	get_countersigner_payment_script, BuiltCommitmentTransaction, ClosingTransaction,
@@ -15,6 +17,7 @@ use crate::ln::types::ChannelId;
 use crate::sign::SignerProvider;
 use crate::types::features::ChannelTypeFeatures;
 use crate::types::payment::PaymentHash;
+use crate::util::logger::Logger;
 
 use bitcoin::blockdata::transaction::Transaction;
 use bitcoin::hashes::{sha256, Hash};
@@ -24,9 +27,10 @@ use bitcoin::secp256k1::PublicKey;
 use bitcoin::TxOut;
 use rgb_lib::{
 	bitcoin::psbt::Psbt as RgbLibPsbt,
+	no_wallet::{inspect_consignment, BundleFilter},
 	wallet::{
 		rust_only::{AssetColoringInfo, ColoringInfo},
-		OnlineOptions, RgbWalletOpsOffline, Wallet,
+		Online, RgbWalletOpsOffline, Wallet,
 	},
 	AssetSchema, Assignment, ConsignmentExt, ContractId, Error as RgbLibError, RgbTransfer,
 	WitnessOrd,
@@ -39,16 +43,16 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::{Arc, Mutex, Weak};
 
 /// Static blinding costant (will be removed in the future)
 pub const STATIC_BLINDING: u64 = 777;
-/// Name of the file containing the electrum URL
-pub const INDEXER_URL_FNAME: &str = "indexer_url";
-/// Name of the file containing the master fingerprint of the wallet
-pub const WALLET_MASTER_FINGERPRINT_FNAME: &str = "wallet_master_fingerprint";
 const INBOUND_EXT: &str = "inbound";
 const OUTBOUND_EXT: &str = "outbound";
-const VANILLA_SYNC_LOOKBACK: u32 = 20;
+
+/// The RGB wallets shared by the nodes running in this process (see [`register_rgb_wallet`]), by
+/// LDK data directory, each with the object returned by going online with it
+static RGB_WALLETS: Mutex<Vec<(PathBuf, Weak<Mutex<Wallet>>, Online)>> = Mutex::new(Vec::new());
 
 /// RGB channel info
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -119,71 +123,105 @@ mod contract_id_serde {
 	}
 }
 
-fn _get_file_in_parent(ldk_data_dir: &Path, fname: &str) -> PathBuf {
-	ldk_data_dir.parent().unwrap().join(fname)
+/// Share the RGB wallet of the node using the given LDK data directory, along with the object
+/// returned by going online with it, with the RGB functionality of LDK.
+///
+/// rgb-lib allows a single instance of a wallet to be open at a time, so LDK doesn't open one and
+/// uses the one of the node, which has to share it before LDK needs it (i.e. before anything can
+/// make LDK operate a channel) and to keep it open for as long as LDK does. Only a weak reference
+/// to the wallet is kept, so the wallet is still closed when the node drops it.
+///
+/// LDK needs the wallet while holding its own locks (e.g. the ones of a channel), so the node must
+/// not call LDK while holding the lock of the wallet, or the two could deadlock. LDK itself only
+/// holds the lock of the wallet while calling the wallet.
+pub fn register_rgb_wallet(ldk_data_dir: &Path, wallet: &Arc<Mutex<Wallet>>, online: Online) {
+	let mut wallets = RGB_WALLETS.lock().unwrap();
+	wallets.retain(|(dir, wallet, _)| dir != ldk_data_dir && wallet.strong_count() > 0);
+	wallets.push((ldk_data_dir.to_path_buf(), Arc::downgrade(wallet), online));
 }
 
-fn _read_file_in_parent(ldk_data_dir: &Path, fname: &str) -> String {
-	fs::read_to_string(_get_file_in_parent(ldk_data_dir, fname)).unwrap()
+/// The wallet the node shares (see [`register_rgb_wallet`]), if any and still open
+fn _shared_rgb_wallet(ldk_data_dir: &Path) -> Option<(Arc<Mutex<Wallet>>, Online)> {
+	let wallets = RGB_WALLETS.lock().unwrap();
+	wallets
+		.iter()
+		.find(|(dir, _, _)| dir == ldk_data_dir)
+		.and_then(|(_, wallet, online)| wallet.upgrade().map(|wallet| (wallet, *online)))
 }
 
-fn _get_master_fingerprint(ldk_data_dir: &Path) -> String {
-	_read_file_in_parent(ldk_data_dir, WALLET_MASTER_FINGERPRINT_FNAME)
+/// Call `f` with the RGB wallet the node shares (see [`register_rgb_wallet`]), locked meanwhile.
+///
+/// `f` must only use the wallet, so that nothing else is locked or awaited while holding its lock.
+///
+/// Panics if the node doesn't share its wallet, as a channel can't be operated without it.
+fn _with_rgb_wallet<T>(ldk_data_dir: &Path, f: impl FnOnce(&Wallet) -> T) -> T {
+	let (wallet, _) = _shared_rgb_wallet(ldk_data_dir).expect("the node shares its RGB wallet");
+	let wallet = wallet.lock().unwrap();
+	f(&wallet)
 }
 
-fn _get_indexer_url(ldk_data_dir: &Path) -> String {
-	_read_file_in_parent(ldk_data_dir, INDEXER_URL_FNAME)
-}
-
-fn _load_rgb_wallet(data_dir: String, master_fingerprint: String) -> Wallet {
-	Wallet::load(&data_dir, &master_fingerprint, None).expect("valid rgb-lib wallet")
-}
-
-fn _get_wallet_data(ldk_data_dir: &Path) -> (String, String) {
-	let data_dir = ldk_data_dir.parent().unwrap().to_string_lossy().to_string();
-	let master_fingerprint = _get_master_fingerprint(ldk_data_dir);
-	(data_dir, master_fingerprint)
-}
-
-async fn _get_rgb_wallet(ldk_data_dir: &Path) -> Wallet {
-	let (data_dir, master_fingerprint) = _get_wallet_data(ldk_data_dir);
-	tokio::task::spawn_blocking(move || _load_rgb_wallet(data_dir, master_fingerprint))
-		.await
-		.unwrap()
+/// Color the PSBT with the RGB wallet, which also consumes the resulting fascia
+fn _color_psbt(ldk_data_dir: &Path, psbt: &mut RgbLibPsbt, coloring_info: ColoringInfo) {
+	_with_rgb_wallet(ldk_data_dir, |wallet| {
+		let (fascia, _) = wallet.color_psbt(psbt, coloring_info).unwrap();
+		wallet.consume_fascia(fascia, Some(WitnessOrd::Ignored)).unwrap();
+	})
 }
 
 pub(crate) fn is_asset_known(contract_id: ContractId, ldk_data_dir: &Path) -> bool {
-	let handle = Handle::current();
-	let _ = handle.enter();
-	let wallet = futures::executor::block_on(_get_rgb_wallet(ldk_data_dir));
-	wallet.is_asset_known(contract_id).unwrap_or(false)
+	_with_rgb_wallet(ldk_data_dir, |wallet| wallet.is_asset_known(contract_id).unwrap_or(false))
 }
 
+/// The funding consignment, received from the channel initiator over the p2p link and written to
+/// disk.
+fn funding_consignment_path(ldk_data_dir: &Path, funding_txid: &str) -> PathBuf {
+	ldk_data_dir.join(format!("consignment_{funding_txid}"))
+}
+
+/// Accept the funding consignment with the wallet the node shares (see [`register_rgb_wallet`]),
+/// which is already online, once the media of the funding asset (given by their digests) are
+/// checked to be available (see [`check_funding_media`]), which refuses the funding with the outer
+/// error before the wallet stores anything, as the node not sharing its wallet does.
 async fn _accept_transfer(
-	ldk_data_dir: &Path, funding_txid: String, funding_vout: u32,
-) -> Result<(RgbTransfer, Vec<Assignment>, HashSet<String>, PathBuf), RgbLibError> {
-	let (data_dir, master_fingerprint) = _get_wallet_data(ldk_data_dir);
-	let indexer_url = _get_indexer_url(ldk_data_dir);
-	// the consignment is received from the channel counterparty over the p2p link and written to disk
-	let consignment_path = ldk_data_dir.join(format!("consignment_{funding_txid}"));
+	ldk_data_dir: &Path, funding_txid: String, funding_vout: u32, funding_media: Vec<String>,
+) -> Result<
+	Result<(RgbTransfer, Vec<Assignment>, HashSet<String>, PathBuf), RgbLibError>,
+	ChannelError,
+> {
+	let ldk_data_dir = ldk_data_dir.to_path_buf();
+	let consignment_path = funding_consignment_path(&ldk_data_dir, &funding_txid);
+	let staging_dir = get_media_staging_dir(&ldk_data_dir, &funding_txid);
 	tokio::task::spawn_blocking(move || {
-		let mut wallet = _load_rgb_wallet(data_dir, master_fingerprint);
-		let online = wallet.go_online(OnlineOptions {
-			indexer_url,
-			skip_consistency_check: true,
-			vanilla_sync_lookback: VANILLA_SYNC_LOOKBACK,
-		})?;
-		let (consignment, assignments, media_digests) = wallet.accept_transfer_consignment(
+		let (wallet, online) = match _shared_rgb_wallet(&ldk_data_dir) {
+			Some(shared) => shared,
+			None => return Err(ChannelError::close("RGB wallet not available".to_owned())),
+		};
+		let mut wallet = wallet.lock().unwrap();
+		check_funding_media(&wallet.get_media_dir(), &staging_dir, &funding_media)?;
+		Ok(_accept_transfer_with_wallet(
+			&mut wallet,
 			online,
 			consignment_path,
-			funding_txid.clone(),
+			funding_txid,
 			funding_vout,
-			STATIC_BLINDING,
-		)?;
-		Ok((consignment, assignments, media_digests, wallet.get_media_dir()))
+		))
 	})
 	.await
 	.unwrap()
+}
+
+fn _accept_transfer_with_wallet(
+	wallet: &mut Wallet, online: Online, consignment_path: PathBuf, funding_txid: String,
+	funding_vout: u32,
+) -> Result<(RgbTransfer, Vec<Assignment>, HashSet<String>, PathBuf), RgbLibError> {
+	let (consignment, assignments, media_digests) = wallet.accept_transfer_consignment(
+		online,
+		consignment_path,
+		funding_txid,
+		funding_vout,
+		STATIC_BLINDING,
+	)?;
+	Ok((consignment, assignments, media_digests, wallet.get_media_dir()))
 }
 
 /// Read TransferInfo file
@@ -362,10 +400,7 @@ where
 	};
 	let psbt = Psbt::from_unsigned_tx(commitment_tx.clone()).unwrap();
 	let mut psbt = RgbLibPsbt::from_str(&psbt.to_string()).unwrap();
-	let handle = Handle::current();
-	let _ = handle.enter();
-	let wallet = futures::executor::block_on(_get_rgb_wallet(ldk_data_dir));
-	let (fascia, _) = wallet.color_psbt(&mut psbt, coloring_info).unwrap();
+	_color_psbt(ldk_data_dir, &mut psbt, coloring_info);
 	let psbt = Psbt::from_str(&psbt.to_string()).unwrap();
 	let modified_tx = match psbt.extract_tx() {
 		Ok(tx) => tx,
@@ -375,8 +410,6 @@ where
 
 	let txid = modified_tx.compute_txid();
 	commitment_transaction.built = BuiltCommitmentTransaction { transaction: modified_tx, txid };
-
-	wallet.consume_fascia(fascia.clone(), Some(WitnessOrd::Ignored)).unwrap();
 
 	// save RGB transfer data to disk
 	let transfer_info = TransferInfo { contract_id, output_map };
@@ -414,10 +447,7 @@ pub(crate) fn color_htlc(
 	};
 	let psbt = Psbt::from_unsigned_tx(htlc_tx.clone()).unwrap();
 	let mut psbt = RgbLibPsbt::from_str(&psbt.to_string()).unwrap();
-	let handle = Handle::current();
-	let _ = handle.enter();
-	let wallet = futures::executor::block_on(_get_rgb_wallet(ldk_data_dir));
-	let (fascia, _) = wallet.color_psbt(&mut psbt, coloring_info).unwrap();
+	_color_psbt(ldk_data_dir, &mut psbt, coloring_info);
 	let psbt = Psbt::from_str(&psbt.to_string()).unwrap();
 	let modified_tx = match psbt.extract_tx() {
 		Ok(tx) => tx,
@@ -425,8 +455,6 @@ pub(crate) fn color_htlc(
 		Err(e) => panic!("should never happen: {e}"),
 	};
 	let txid = &modified_tx.compute_txid();
-
-	wallet.consume_fascia(fascia.clone(), Some(WitnessOrd::Ignored)).unwrap();
 
 	// save RGB transfer data to disk
 	let transfer_info = TransferInfo { contract_id, output_map };
@@ -479,10 +507,7 @@ pub(crate) fn color_closing(
 	};
 	let psbt = Psbt::from_unsigned_tx(closing_tx.clone()).unwrap();
 	let mut psbt = RgbLibPsbt::from_str(&psbt.to_string()).unwrap();
-	let handle = Handle::current();
-	let _ = handle.enter();
-	let wallet = futures::executor::block_on(_get_rgb_wallet(ldk_data_dir));
-	let (fascia, _) = wallet.color_psbt(&mut psbt, coloring_info).unwrap();
+	_color_psbt(ldk_data_dir, &mut psbt, coloring_info);
 	let psbt = Psbt::from_str(&psbt.to_string()).unwrap();
 	let modified_tx = match psbt.extract_tx() {
 		Ok(tx) => tx,
@@ -492,8 +517,6 @@ pub(crate) fn color_closing(
 
 	let txid = &modified_tx.compute_txid();
 	closing_transaction.built = modified_tx;
-
-	wallet.consume_fascia(fascia.clone(), Some(WitnessOrd::Ignored)).unwrap();
 
 	// save RGB transfer data to disk
 	let transfer_info = TransferInfo { contract_id, output_map };
@@ -613,18 +636,150 @@ pub fn get_media_staging_dir(ldk_data_dir: &Path, funding_txid: &str) -> PathBuf
 	ldk_data_dir.join(format!("media_staging_{funding_txid}"))
 }
 
-/// Handle funding on the receiver side
-pub(crate) fn handle_funding(
-	temporary_channel_id: &ChannelId, funding_txid: String, funding_vout: u32, ldk_data_dir: &Path,
-	push_asset_amount: Option<u64>,
+/// The asset amount a funding assignment puts in the channel. The assignment comes from the
+/// consignment sent by the channel initiator, so any type that can't fund a channel (e.g. an
+/// inflation, link or mint right) must close the channel instead of panicking.
+fn funding_assignment_amount(assignment: &Assignment) -> Result<u64, ChannelError> {
+	match assignment {
+		Assignment::Fungible(amt) => Ok(*amt),
+		Assignment::NonFungible => Ok(1),
+		other => {
+			Err(ChannelError::close(format!("Unsupported RGB assignment for funding: {other:?}")))
+		},
+	}
+}
+
+/// Check the media files of the funding asset, given by their digests, are available to the
+/// acceptor: already in the wallet media directory, or staged as received from the initiator, with
+/// the expected digest.
+fn check_funding_media(
+	media_dir: &Path, staging_dir: &Path, digests: &[String],
 ) -> Result<(), ChannelError> {
+	for digest in digests {
+		if media_dir.join(digest).exists() {
+			continue;
+		}
+		let Ok(media_bytes) = fs::read(staging_dir.join(digest)) else {
+			return Err(ChannelError::close(format!(
+				"Missing RGB media file {digest} for funding"
+			)));
+		};
+		if sha256::Hash::hash(&media_bytes).to_string() != *digest {
+			return Err(ChannelError::close(format!(
+				"Corrupt RGB media file {digest} for funding"
+			)));
+		}
+	}
+	Ok(())
+}
+
+/// The amounts a funding puts on each side of the channel.
+struct FundingAmounts {
+	/// The amount of the channel initiator, which funds the channel
+	initiator: u64,
+	/// The amount of the channel acceptor, the one the initiator pushes to it
+	acceptor: u64,
+}
+
+/// The amounts a funding puts on each side of the channel, given the assignments the funding
+/// consignment pays to the funding output.
+fn funding_amounts(
+	funding_assignments: &[Assignment], push_asset_amount: Option<u64>,
+) -> Result<FundingAmounts, ChannelError> {
+	if funding_assignments.len() != 1 {
+		return Err(ChannelError::close(format!(
+			"Unexpected number of RGB assignments: {}",
+			funding_assignments.len()
+		)));
+	}
+	let channel_rgb_amount = funding_assignment_amount(&funding_assignments[0])?;
+	let push_amount = push_asset_amount.unwrap_or(0);
+	let initiator_amount = channel_rgb_amount.checked_sub(push_amount).ok_or_else(|| {
+		ChannelError::close(format!(
+			"push_asset_amount {push_amount} exceeds channel asset amount {channel_rgb_amount}"
+		))
+	})?;
+	Ok(FundingAmounts { initiator: initiator_amount, acceptor: push_amount })
+}
+
+/// Check the amounts a funding puts in the channel (see [`funding_amounts`]) from the consignment
+/// alone, before the wallet accepts it, returning the digests of the media of the funding asset.
+///
+/// Accepting the consignment stores its contract and transfer in the wallet, where they stay if the
+/// funding is then refused: refusing beforehand what the consignment shows to be wrong (e.g. an
+/// inflation right paid to the funding output) leaves nothing behind, so an initiator can't grow
+/// the acceptor's storage by repeating such fundings. The inspection doesn't validate the
+/// consignment, which accepting it does, so the amounts are checked again on the accepted
+/// assignments.
+fn check_funding_consignment(
+	consignment_path: &Path, funding_txid: &str, funding_vout: u32, push_asset_amount: Option<u64>,
+) -> Result<Vec<String>, ChannelError> {
+	let inspection = match inspect_consignment(
+		consignment_path.to_string_lossy().to_string(),
+		BundleFilter::Witness(funding_txid.to_string()),
+	) {
+		Ok(inspection) => inspection,
+		Err(RgbLibError::InvalidFilePath { .. }) => {
+			return Err(ChannelError::close("Failed to find RGB consignment".to_owned()))
+		},
+		// the inspection reads the consignment only, so the details come from the initiator
+		Err(e) => {
+			return Err(ChannelError::close(format!("Invalid RGB consignment for funding: {e}")))
+		},
+	};
+	// the assignments to the funding output, as the wallet finds the ones it receives at a vout of
+	// the witness TX: the inspection reports a seal pointing to the witness TX with its TXID
+	let funding_assignments: Vec<Assignment> = inspection
+		.witnesses
+		.iter()
+		.flat_map(|w| w.operations.iter())
+		.flat_map(|o| o.transitions.iter())
+		.flat_map(|t| t.outputs.iter())
+		.filter(|o| o.txid.as_deref() == Some(funding_txid) && o.vout == Some(funding_vout))
+		.map(|o| o.assignment.clone())
+		.collect();
+	funding_amounts(&funding_assignments, push_asset_amount)?;
+	Ok(inspection.genesis.media.into_iter().map(|m| m.digest).collect())
+}
+
+/// Close the channel because a service couldn't be used, telling the counterparty only `msg` and
+/// logging the details of the failure: some services are chosen by the initiator (e.g. the reject
+/// list URL is committed in the contract genesis), so the details of a failed request would let it
+/// probe the acceptor's network, and the configured ones (e.g. the indexer) are no business of the
+/// counterparty either.
+fn close_keeping_details<L: Deref>(
+	logger: &L, msg: &str, details: impl core::fmt::Display,
+) -> ChannelError
+where
+	L::Target: Logger,
+{
+	log_error!(logger, "{msg}: {details}");
+	ChannelError::close(msg.to_owned())
+}
+
+/// Handle funding on the receiver side
+pub(crate) fn handle_funding<L: Deref>(
+	temporary_channel_id: &ChannelId, funding_txid: String, funding_vout: u32, ldk_data_dir: &Path,
+	push_asset_amount: Option<u64>, logger: &L,
+) -> Result<(), ChannelError>
+where
+	L::Target: Logger,
+{
+	let funding_media = check_funding_consignment(
+		&funding_consignment_path(ldk_data_dir, &funding_txid),
+		&funding_txid,
+		funding_vout,
+		push_asset_amount,
+	)?;
+
 	let handle = Handle::current();
 	let _ = handle.enter();
 	let accept_res = futures::executor::block_on(_accept_transfer(
 		ldk_data_dir,
 		funding_txid.clone(),
 		funding_vout,
-	));
+		funding_media,
+	))?;
 	let (consignment, remote_rgb_assignments, media_digests, media_dir) = match accept_res {
 		Ok(res) => res,
 		Err(RgbLibError::InvalidConsignment) => {
@@ -642,29 +797,36 @@ pub(crate) fn handle_funding(
 		Err(RgbLibError::Indexer { details })
 		| Err(RgbLibError::InvalidIndexer { details })
 		| Err(RgbLibError::Network { details }) => {
-			return Err(ChannelError::close(format!("Failed to connect to indexer: {details}")))
+			return Err(close_keeping_details(logger, "Failed to connect to indexer", details))
 		},
-		Err(e) => return Err(ChannelError::close(format!("Unexpected error: {e}"))),
+		// the funding assignment has a rejected opout along its history (see the contract's reject
+		// list): the assets the initiator puts in the channel are not valid
+		Err(RgbLibError::ConsignmentRejected { opouts }) => {
+			return Err(ChannelError::close(format!(
+				"RGB funding rejected by the contract's reject list, rejected opouts: {opouts:?}"
+			)))
+		},
+		// the reject list must be read to accept the funding, which is refused otherwise
+		Err(RgbLibError::RejectListService { details }) => {
+			return Err(close_keeping_details(
+				logger,
+				"Failed to read the RGB reject list",
+				details,
+			))
+		},
+		Err(e) => return Err(close_keeping_details(logger, "Unexpected error", e)),
 	};
 
 	let staging_dir = get_media_staging_dir(ldk_data_dir, &funding_txid);
+	// checked before accepting from the inspected genesis, checked again from the accepted one
+	let media_digests: Vec<String> = media_digests.into_iter().collect();
+	check_funding_media(&media_dir, &staging_dir, &media_digests)?;
 	for digest in media_digests {
 		let media_path = media_dir.join(&digest);
 		if media_path.exists() {
 			continue;
 		}
-		let staged_path = staging_dir.join(&digest);
-		let Ok(media_bytes) = fs::read(&staged_path) else {
-			return Err(ChannelError::close(format!(
-				"Missing RGB media file {digest} for funding"
-			)));
-		};
-		if sha256::Hash::hash(&media_bytes).to_string() != digest {
-			return Err(ChannelError::close(format!(
-				"Corrupt RGB media file {digest} for funding"
-			)));
-		}
-		if let Err(e) = fs::rename(&staged_path, &media_path) {
+		if let Err(e) = fs::rename(staging_dir.join(&digest), &media_path) {
 			return Err(ChannelError::close(format!(
 				"Failed to store RGB media file {digest} for funding: {e}"
 			)));
@@ -673,28 +835,13 @@ pub(crate) fn handle_funding(
 	// on the error paths above the staging directory is left for the file transfer handler's sweep
 	let _ = fs::remove_dir_all(&staging_dir);
 
-	if remote_rgb_assignments.len() != 1 {
-		return Err(ChannelError::close(format!(
-			"Unexpected number of RGB assignments: {}",
-			remote_rgb_assignments.len()
-		)));
-	}
-	let channel_rgb_amount = match remote_rgb_assignments[0] {
-		Assignment::Fungible(amt) => amt,
-		Assignment::NonFungible => 1,
-		_ => unreachable!("unsupported schema"),
-	};
-	let push_amount = push_asset_amount.unwrap_or(0);
-	let remote_rgb_amount = channel_rgb_amount.checked_sub(push_amount).ok_or_else(|| {
-		ChannelError::close(format!(
-			"push_asset_amount {push_amount} exceeds channel asset amount {channel_rgb_amount}"
-		))
-	})?;
+	// the acceptor is the local side
+	let amounts = funding_amounts(&remote_rgb_assignments, push_asset_amount)?;
 	let rgb_info = RgbInfo {
 		contract_id: consignment.contract_id(),
 		schema: AssetSchema::from_schema_id(consignment.schema_id()).unwrap(),
-		local_rgb_amount: push_amount,
-		remote_rgb_amount,
+		local_rgb_amount: amounts.acceptor,
+		remote_rgb_amount: amounts.initiator,
 		batch_transfer_idx: None,
 		// only meaningful on the initiator side, which is the one that sends media
 		counterparty_knows_asset: false,
@@ -783,4 +930,34 @@ pub(crate) fn filter_first_hops(
 		rgb_info.contract_id == contract_id && rgb_info.local_rgb_amount >= rgb_amount
 	});
 	(contract_id, rgb_amount)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn funding_assignment_amount_success() {
+		assert_eq!(funding_assignment_amount(&Assignment::Fungible(42)).unwrap(), 42);
+		assert_eq!(funding_assignment_amount(&Assignment::NonFungible).unwrap(), 1);
+	}
+
+	// a channel initiator controls the funding consignment, so it could assign to the funding
+	// output only a right instead of an amount: this must close the channel, not panic
+	#[test]
+	fn funding_assignment_amount_unsupported() {
+		for assignment in [
+			Assignment::InflationRight(42),
+			Assignment::LinkRight,
+			Assignment::MintRight,
+			Assignment::Any,
+		] {
+			match funding_assignment_amount(&assignment) {
+				Err(ChannelError::Close((msg, _))) => {
+					assert!(msg.starts_with("Unsupported RGB assignment for funding"), "{msg}")
+				},
+				res => panic!("unexpected result for {assignment:?}: {res:?}"),
+			}
+		}
+	}
 }
