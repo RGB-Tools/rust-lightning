@@ -76,6 +76,17 @@ fn check_blinded_forward(
 	Ok((amt_to_forward, outgoing_cltv_value))
 }
 
+/// Whether an ingoing RGB payment covers the amount the onion payload says
+/// we are supposed to receive.
+///
+/// The contract ids must match exactly: comparing the `(ContractId, u64)`
+/// tuples directly would compare contract ids first, so a payment in a
+/// different asset could pass the amount check whenever its contract id
+/// sorts after the expected one, regardless of the amount paid.
+fn rgb_payment_covers(expected: (ContractId, u64), ingoing: (ContractId, u64)) -> bool {
+	expected.0 == ingoing.0 && expected.1 <= ingoing.1
+}
+
 enum RoutingInfo {
 	Direct {
 		short_channel_id: u64,
@@ -384,7 +395,7 @@ pub(super) fn create_recv_pending_htlc_info(
 			});
 		},
 		(None, None) => {},
-		(Some(x), Some(y)) if x <= y => {},
+		(Some(expected), Some(ingoing)) if rgb_payment_covers(expected, ingoing) => {},
 		_ => {
 			return Err(InboundHTLCErr {
 				reason: LocalHTLCFailureReason::RgbFinalIncorrectHTLCAmount,
@@ -771,6 +782,26 @@ mod tests {
 			},
 			_ => panic!("expected a received keysend"),
 		};
+	}
+
+	#[test]
+	fn rgb_payment_covers_requires_matching_contract() {
+		use super::rgb_payment_covers;
+		use rgb_lib::ContractId;
+
+		let expected_contract = ContractId::copy_from_slice([1u8; 32]).unwrap();
+		let other_contract = ContractId::copy_from_slice([2u8; 32]).unwrap();
+
+		// A payment in a different asset must not pass, however large the
+		// amount: tuple comparison would order by contract id first and
+		// let this through.
+		assert!(!rgb_payment_covers((expected_contract, 100), (other_contract, u64::MAX)));
+		assert!(!rgb_payment_covers((other_contract, 100), (expected_contract, u64::MAX)));
+
+		// Same contract: exact and over-payment pass, underpayment fails.
+		assert!(rgb_payment_covers((expected_contract, 100), (expected_contract, 100)));
+		assert!(rgb_payment_covers((expected_contract, 100), (expected_contract, 101)));
+		assert!(!rgb_payment_covers((expected_contract, 100), (expected_contract, 99)));
 	}
 
 	fn make_update_add_msg(
